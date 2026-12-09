@@ -4,7 +4,6 @@ import android.app.Notification
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.media.MediaPlayer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
@@ -21,7 +20,17 @@ class MessageListenerService : NotificationListenerService(), TextToSpeech.OnIni
     private var mediaSession: MediaSession? = null
     private var focusRequest: AudioFocusRequest? = null
     private var ready = false
-    private var stopRequested = false
+
+    // Only accept notifications from known SMS/MMS apps, never general app notifications.
+    private val smsPackages = setOf(
+        "com.google.android.apps.messaging",
+        "com.samsung.android.messaging",
+        "com.android.messaging",
+        "com.android.mms",
+        "com.motorola.messaging",
+        "com.verizon.messaging.vzmsgs"
+    )
+    private val recentlySpoken = LinkedHashMap<String, String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -51,22 +60,47 @@ class MessageListenerService : NotificationListenerService(), TextToSpeech.OnIni
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (!ready || !hasHeadphonesConnected()) return
-        val notification = sbn.notification ?: return
-        val extras = notification.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val body = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
-            ?: extras.getCharSequence(Notification.EXTRA_TEXT))?.toString()?.trim().orEmpty()
-        if (body.isBlank() || sbn.packageName == packageName) return
-        if (!ContactFilter.allows(this, title)) return
+        if (sbn.packageName !in smsPackages || sbn.packageName == packageName) return
 
-        val message = if (title.isBlank()) body else "$title says: $body"
-        stopRequested = false
+        val notification = sbn.notification ?: return
+        // SMS apps must identify this as a message notification, or provide Android's
+        // structured MessagingStyle message data. This rejects unrelated app alerts.
+        val extras = notification.extras ?: return
+        val messageBundles = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        val latestMessage = messageBundles
+            ?.mapNotNull { it as? Bundle }
+            ?.lastOrNull()
+        val isMessageNotification =
+            notification.category == Notification.CATEGORY_MESSAGE || latestMessage != null
+        if (!isMessageNotification) return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        val body = (latestMessage?.getCharSequence("text")
+            ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT))
+            ?.toString()?.trim().orEmpty()
+        if (body.isBlank()) return
+
+        val sender = (latestMessage?.getCharSequence("sender")
+            ?: extras.getCharSequence(Notification.EXTRA_TITLE))
+            ?.toString()?.trim().orEmpty()
+        val dedupeKey = sbn.key
+        if (recentlySpoken[dedupeKey] == body) return
+        recentlySpoken[dedupeKey] = body
+        while (recentlySpoken.size > 100) {
+            recentlySpoken.remove(recentlySpoken.keys.first())
+        }
+
+        if (!ContactFilter.allows(this, sender)) return
+        val spokenText = if (sender.isBlank()) body else "$sender says: $body"
+
         requestAudioFocus()
         mediaSession?.isActive = true
         mediaSession?.setPlaybackState(PlaybackState.Builder()
             .setActions(PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_PAUSE)
             .setState(PlaybackState.STATE_PLAYING, 0L, 1f).build())
-        tts.speak(message, TextToSpeech.QUEUE_ADD, Bundle(), "earread-${sbn.key}")
+        // Flush older queued speech so only the newest incoming message is read.
+        tts.speak(spokenText, TextToSpeech.QUEUE_FLUSH, Bundle(), "earread-${sbn.key}")
     }
 
     private fun hasHeadphonesConnected(): Boolean {
@@ -102,7 +136,6 @@ class MessageListenerService : NotificationListenerService(), TextToSpeech.OnIni
     }
 
     private fun stopReading() {
-        stopRequested = true
         if (ready) tts.stop()
         mediaSession?.isActive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -113,7 +146,9 @@ class MessageListenerService : NotificationListenerService(), TextToSpeech.OnIni
         }
     }
 
-    override fun onNotificationRemoved(sbn: StatusBarNotification) { }
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        recentlySpoken.remove(sbn.key)
+    }
 
     override fun onDestroy() {
         stopReading()
